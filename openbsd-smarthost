@@ -1,0 +1,458 @@
+#!/bin/sh
+#
+# openbsd-smarthost: make an OpenBSD box hand all of its outbound mail to
+# an authenticated smart host, and send root's mail somewhere useful.
+#
+# usage: openbsd-smarthost [-npt] config
+#
+# See README.md for what it changes and why. ISC licence; see LICENSE.
+
+set -fu
+
+prog=${0##*/}
+etc=/etc/mail
+label=smarthost
+sp=' '
+tab=$(printf '\t')
+
+usage() {
+	echo "usage: $prog [-npt] config" >&2
+	exit 1
+}
+
+die() {
+	echo "$prog: $*" >&2
+	exit 1
+}
+
+say() {
+	echo "$prog: $*"
+}
+
+# Values that end up inside smtpd.conf or aliases(5) must not contain
+# anything that would need quoting there.
+check_value() {
+	case $2 in
+	*"$sp"*|*"$tab"*|*\"*|*\\*|*\'*)
+		die "$1 must not contain spaces, tabs, quotes or backslashes" ;;
+	esac
+}
+
+check_address() {
+	check_value "$1" "$2"
+	case $2 in
+	?*@?*) ;;
+	*) die "$1 should be an email address, not '$2'" ;;
+	esac
+}
+
+echo_off=0
+work=
+cleanup() {
+	[ $echo_off -eq 1 ] && stty echo 2>/dev/null
+	[ -n "$work" ] && rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+dryrun=0 newpw=0 sendtest=0
+while getopts npt opt; do
+	case $opt in
+	n) dryrun=1 ;;
+	p) newpw=1 ;;
+	t) sendtest=1 ;;
+	*) usage ;;
+	esac
+done
+shift $((OPTIND - 1))
+[ $# -eq 1 ] || usage
+conf=$1
+
+[ "$(uname -s)" = OpenBSD ] || die "this script is for OpenBSD"
+command -v print >/dev/null 2>&1 || die "run this with OpenBSD's /bin/sh"
+[ "$(id -u)" -eq 0 ] || die "must be run as root"
+[ -r "$conf" ] || die "cannot read $conf"
+
+#
+# Load the configuration. It is a shell fragment: VARIABLE=value.
+#
+SMARTHOST= AUTH_USER= ENVELOPE_FROM= ADMIN_USER= ADMIN_FORWARD=
+MAIL_DOMAIN= MAILNAME= DKIM_SELECTORS=
+case $conf in
+*/*) . "$conf" ;;
+*) . "./$conf" ;;
+esac
+
+[ -n "$SMARTHOST" ] || die "SMARTHOST is not set in $conf"
+[ -n "$AUTH_USER" ] || die "AUTH_USER is not set in $conf"
+[ -n "$ADMIN_USER" ] || die "ADMIN_USER is not set in $conf"
+
+scheme=${SMARTHOST%%://*}
+hostport=${SMARTHOST#*://}
+case $scheme in
+smtps|smtp+tls) ;;
+*) die "SMARTHOST must start with smtps:// or smtp+tls://," \
+    "since a password is sent to it" ;;
+esac
+case $hostport in
+''|*@*|*/*) die "SMARTHOST should look like smtps://host[:port]" ;;
+esac
+check_value SMARTHOST "$hostport"
+smarthost_name=${hostport%%:*}
+
+check_value AUTH_USER "$AUTH_USER"
+case $AUTH_USER in
+*:*) die "AUTH_USER must not contain a colon" ;;
+esac
+check_value ADMIN_USER "$ADMIN_USER"
+[ -z "$ENVELOPE_FROM" ] || check_address ENVELOPE_FROM "$ENVELOPE_FROM"
+[ -z "$ADMIN_FORWARD" ] || check_address ADMIN_FORWARD "$ADMIN_FORWARD"
+[ -z "$MAIL_DOMAIN" ] || check_value MAIL_DOMAIN "$MAIL_DOMAIN"
+[ -z "$MAILNAME" ] || check_value MAILNAME "$MAILNAME"
+for sel in $DKIM_SELECTORS; do
+	check_value DKIM_SELECTORS "$sel"
+done
+
+pwent=$(awk -F: -v u="$ADMIN_USER" \
+    '$1 == u { print $3 ":" $4 ":" $6; exit }' /etc/passwd)
+[ -n "$pwent" ] || die "ADMIN_USER $ADMIN_USER is not in /etc/passwd"
+admin_uid=${pwent%%:*}
+pwent=${pwent#*:}
+admin_gid=${pwent%%:*}
+admin_home=${pwent#*:}
+if [ -n "$ADMIN_FORWARD" ] && [ ! -d "$admin_home" ]; then
+	die "$ADMIN_USER's home directory $admin_home does not exist"
+fi
+
+grep -q '^_smtpd:' /etc/group || die "there is no _smtpd group"
+[ -f $etc/aliases ] || die "$etc/aliases is missing"
+
+fqdn=$(hostname)
+short=${fqdn%%.*}
+if [ -z "$MAILNAME" ] && [ -n "$MAIL_DOMAIN" ]; then
+	MAILNAME=$short.$MAIL_DOMAIN
+fi
+
+work=$(mktemp -d "/tmp/$prog.XXXXXXXXXX") || die "cannot make a work directory"
+
+#
+# Is there already a secret for this smart host and user?
+#
+have_secret() {
+	[ -f $etc/secrets ] && awk -v l="$label" -v u="$AUTH_USER:" '
+	    $1 == l && index($2, u) == 1 { found = 1 }
+	    END { exit !found }' $etc/secrets
+}
+
+need_pw=0
+if [ $newpw -eq 1 ] || ! have_secret; then
+	need_pw=1
+fi
+
+# The password is only ever handled by shell builtins (read, and ksh's
+# print below), so it never shows up in ps(1). A here-document would
+# put it in a temporary file, so there isn't one.
+pw=
+read_pw() {
+	if [ -t 0 ]; then
+		printf 'Password for %s at %s: ' \
+		    "$AUTH_USER" "$smarthost_name" >&2
+		stty -echo && echo_off=1
+		IFS= read -r pw || [ -n "$pw" ]
+		stty echo
+		echo_off=0
+		echo >&2
+	else
+		IFS= read -r pw || [ -n "$pw" ]
+	fi
+	[ -n "$pw" ] || die "no password given"
+	case $pw in
+	*"$sp"*|*"$tab"*)
+		die "a password with spaces or tabs in it is not supported" ;;
+	esac
+}
+
+if [ $need_pw -eq 1 ] && [ $dryrun -eq 0 ]; then
+	read_pw
+fi
+
+#
+# Build every file in the work directory first.
+#
+if [ -n "$MAILNAME" ]; then
+	echo "$MAILNAME" > "$work/mailname"
+fi
+
+awk -v u="$ADMIN_USER" '
+	/^[[:blank:]]*root[[:blank:]]*:/ {
+		if (!done)
+			print "root: " u
+		done = 1
+		next
+	}
+	{ print }
+	END {
+		if (!done)
+			print "root: " u
+	}' $etc/aliases > "$work/aliases" || die "cannot build aliases"
+
+if [ -n "$ADMIN_FORWARD" ]; then
+	echo "$ADMIN_FORWARD" > "$work/forward"
+fi
+
+names="\"localhost\", \"$fqdn\""
+if [ -n "$MAILNAME" ] && [ "$MAILNAME" != "$fqdn" ]; then
+	names="$names, \"$MAILNAME\""
+fi
+mailfrom=
+[ -z "$ENVELOPE_FROM" ] || mailfrom=" mail-from \"$ENVELOPE_FROM\""
+
+cat > "$work/smtpd.conf" <<EOF
+# Written by $prog. Running it again replaces this file; the
+# original is kept as smtpd.conf.orig.
+
+table aliases file:$etc/aliases
+table secrets file:$etc/secrets
+table localnames { $names }
+
+listen on socket
+listen on lo0
+
+action "local" mbox alias <aliases>
+action "relay" relay host $scheme://$label@$hostport \\
+	auth <secrets>$mailfrom
+
+match from local for domain <localnames> action "local"
+match from local for any action "relay"
+EOF
+
+# Check the new configuration against the new aliases and a stand-in
+# secrets file, so this works before anything is installed.
+umask_saved=$(umask)
+umask 077
+echo "$label $AUTH_USER:placeholder" > "$work/secrets.check"
+umask "$umask_saved"
+sed -e "s|file:$etc/aliases|file:$work/aliases|" \
+    -e "s|file:$etc/secrets|file:$work/secrets.check|" \
+    "$work/smtpd.conf" > "$work/smtpd.conf.check"
+if ! smtpd -n -f "$work/smtpd.conf.check" >"$work/check.out" 2>&1; then
+	cat "$work/check.out" >&2
+	die "smtpd rejected the configuration it was about to install"
+fi
+
+#
+# Install what has changed.
+#
+changed=0
+
+# install_file src dst owner group mode
+install_file() {
+	if [ -f "$2" ] && cmp -s "$1" "$2"; then
+		return 0
+	fi
+	changed=1
+	if [ $dryrun -eq 1 ]; then
+		say "would change $2:"
+		if [ -f "$2" ]; then
+			diff -u "$2" "$1"
+		else
+			sed 's/^/+/' "$1"
+		fi
+		return 0
+	fi
+	if [ -f "$2" ] && [ ! -e "$2.orig" ]; then
+		cp -p "$2" "$2.orig" || die "cannot back up $2"
+	fi
+	if cp "$1" "$2.$prog" &&
+	    chown "$3:$4" "$2.$prog" &&
+	    chmod "$5" "$2.$prog" &&
+	    mv -f "$2.$prog" "$2"; then
+		say "updated $2"
+	else
+		rm -f "$2.$prog"
+		die "cannot install $2"
+	fi
+}
+
+if [ $need_pw -eq 1 ]; then
+	changed=1
+	if [ $dryrun -eq 1 ]; then
+		say "would set the $label entry in $etc/secrets" \
+		    "(and ask for the password)"
+	else
+		umask 077
+		{
+			[ -f $etc/secrets ] &&
+			    awk -v l="$label" '$1 != l' $etc/secrets
+			print -r -- "$label $AUTH_USER:$pw"
+		} > $etc/secrets.$prog || die "cannot write $etc/secrets.$prog"
+		umask "$umask_saved"
+		pw=
+		if chown root:_smtpd $etc/secrets.$prog &&
+		    chmod 0640 $etc/secrets.$prog &&
+		    mv -f $etc/secrets.$prog $etc/secrets; then
+			say "updated $etc/secrets"
+		else
+			rm -f $etc/secrets.$prog
+			die "cannot install $etc/secrets"
+		fi
+	fi
+elif [ $dryrun -eq 0 ]; then
+	# Keep the existing secret, but make sure it isn't readable
+	# by anyone it shouldn't be.
+	chown root:_smtpd $etc/secrets && chmod 0640 $etc/secrets ||
+	    die "cannot fix the ownership of $etc/secrets"
+fi
+
+install_file "$work/aliases" $etc/aliases root wheel 0644
+if [ -n "$MAILNAME" ]; then
+	install_file "$work/mailname" $etc/mailname root wheel 0644
+fi
+if [ -n "$ADMIN_FORWARD" ]; then
+	install_file "$work/forward" "$admin_home/.forward" \
+	    "$admin_uid" "$admin_gid" 0644
+fi
+install_file "$work/smtpd.conf" $etc/smtpd.conf root wheel 0644
+
+if [ $dryrun -eq 1 ]; then
+	[ $changed -eq 1 ] || say "nothing would change"
+	[ $sendtest -eq 0 ] || say "not sending test messages in a dry run"
+elif [ $changed -eq 1 ]; then
+	rcctl enable smtpd >/dev/null || die "cannot enable smtpd"
+	rcctl restart smtpd >/dev/null || die "smtpd did not restart"
+	say "restarted smtpd"
+else
+	say "nothing to change"
+	rcctl check smtpd >/dev/null || rcctl start smtpd >/dev/null ||
+	    die "smtpd is not running and would not start"
+fi
+
+#
+# Where does mail go now?
+#
+route="root -> $ADMIN_USER"
+[ -z "$ADMIN_FORWARD" ] || route="$route -> $ADMIN_FORWARD"
+say "$route"
+route="everything else -> $SMARTHOST as $AUTH_USER"
+[ -z "$ENVELOPE_FROM" ] || route="$route, envelope sender $ENVELOPE_FROM"
+say "$route"
+
+#
+# Test messages: one from mail(1), one with a From: header like cron's,
+# which has no domain in it.
+#
+send_tests() {
+	stamp=$(date '+%Y-%m-%d %H:%M:%S %Z')
+	sleep 1
+	mail -s "$short: $prog test ($stamp)" root <<EOF
+This came from $fqdn via mail(1), relayed through $smarthost_name.
+If you can read it, root's mail reaches you.
+EOF
+	sendmail -t <<EOF
+From: root (Cron Daemon)
+To: root
+Subject: $short: $prog cron-style test ($stamp)
+
+This imitates cron(8), whose From: header has no domain in it.
+If it arrived intact, the smart host copes with that.
+EOF
+	say "sent two test messages to root; waiting for the queue to empty"
+	i=0
+	while [ $i -lt 30 ] && [ -n "$(smtpctl show queue 2>/dev/null)" ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	if [ -n "$(smtpctl show queue 2>/dev/null)" ]; then
+		say "mail is still queued after 30 seconds;" \
+		    "see 'smtpctl show queue' and /var/log/maillog"
+	else
+		say "queue is empty; latest deliveries in /var/log/maillog:"
+		grep ' delivery ' /var/log/maillog 2>/dev/null | tail -n 2
+	fi
+}
+
+if [ $sendtest -eq 1 ] && [ $dryrun -eq 0 ]; then
+	send_tests
+fi
+
+#
+# DNS. Nothing here changes anything; it reports what is missing so
+# you can ask whoever runs the zone.
+#
+asks=
+ask() {
+	asks="$asks
+    $*"
+}
+
+dns_report() {
+	if ! command -v dig >/dev/null 2>&1; then
+		say "dig(1) is not installed; skipping the DNS checks"
+		return
+	fi
+
+	envdom=${ENVELOPE_FROM:-$AUTH_USER}
+	envdom=${envdom#*@}
+	hdrdom=${MAIL_DOMAIN:-$envdom}
+
+	# dig exits non-zero only when it gets no answer at all.
+	if ! dig +short SOA "$envdom" >/dev/null 2>&1; then
+		say "no answer from the DNS; skipping the DNS checks"
+		return
+	fi
+
+	echo
+	echo "DNS for mail from $fqdn:"
+
+	if [ -n "$MAILNAME" ]; then
+		addrs=$(dig +short A "$MAILNAME")$(dig +short AAAA "$MAILNAME")
+		if [ -n "$addrs" ]; then
+			echo "  ok       $MAILNAME exists"
+		elif [ "$MAILNAME" = "$fqdn" ]; then
+			echo "  missing  $MAILNAME has no address"
+			ask "$MAILNAME.  A and/or AAAA  (this host's addresses)"
+		else
+			echo "  missing  $MAILNAME does not exist"
+			ask "$MAILNAME.  CNAME  $fqdn."
+		fi
+	fi
+
+	spf=$(dig +short TXT "$envdom" | grep -i 'v=spf1')
+	if [ -n "$spf" ]; then
+		echo "  ok       SPF for $envdom: $spf"
+	else
+		echo "  missing  SPF for $envdom"
+		ask "$envdom.  TXT  an SPF record that lets" \
+		    "$smarthost_name send for $envdom"
+	fi
+
+	dmarc=$(dig +short TXT "_dmarc.$hdrdom" | grep -i 'v=dmarc1')
+	if [ -n "$dmarc" ]; then
+		echo "  ok       DMARC for $hdrdom: $dmarc"
+	else
+		echo "  missing  DMARC for $hdrdom" \
+		    "(optional, but receivers like it)"
+		ask "_dmarc.$hdrdom.  TXT  a DMARC policy for $hdrdom"
+	fi
+
+	for sel in $DKIM_SELECTORS; do
+		name=$sel._domainkey.$hdrdom
+		if dig +short TXT "$name" | grep -qi 'p='; then
+			echo "  ok       DKIM key $name"
+		else
+			echo "  missing  DKIM key $name"
+			ask "$name.  the DKIM record $smarthost_name" \
+			    "publishes for selector $sel"
+		fi
+	done
+
+	echo
+	if [ -n "$asks" ]; then
+		echo "Ask the DNS operator for:$asks"
+	else
+		echo "Nothing to ask the DNS operator for."
+	fi
+}
+
+dns_report
+exit 0

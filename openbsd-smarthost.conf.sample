@@ -1,0 +1,41 @@
+# openbsd-smarthost configuration. Copy this and edit it. Then see what
+# would change, and do it, sending two test messages to root:
+#
+#	doas sh openbsd-smarthost -n your.conf
+#	doas sh openbsd-smarthost -t your.conf
+#
+# Nothing in here is secret: the smart host password is asked for when
+# the script runs, and is kept only in /etc/mail/secrets. The same file
+# can be used on every box that shares a smart host.
+
+# The smart host, as smtps://host[:port] (TLS from the start, port 465
+# by default) or smtp+tls://host[:port] (mandatory STARTTLS, port 25
+# unless you give one; submission is usually 587).
+SMARTHOST=smtps://smtp.example.org
+
+# The username for SMTP AUTH at the smart host.
+AUTH_USER=admin@example.org
+
+# The envelope sender (MAIL FROM) for everything this box relays. Most
+# smart hosts insist this is an address the account owns. Bounces come
+# back here. Leave it empty to send with the original sender instead.
+ENVELOPE_FROM=admin@example.org
+
+# The local user whose mail root's mail joins. The stock aliases file
+# already points the system accounts at root.
+ADMIN_USER=admin
+
+# Where ADMIN_USER's mail goes; written to their ~/.forward. Leave it
+# empty to deliver it locally instead.
+ADMIN_FORWARD=admin@example.org
+
+# A domain you control. /etc/mail/mailname becomes <short hostname>.<this>,
+# so locally generated mail is from root@box.example.org rather than from
+# whatever the box happens to be called. Set MAILNAME to choose the whole
+# name yourself; leave both empty to leave mailname alone.
+MAIL_DOMAIN=example.org
+#MAILNAME=box.example.org
+
+# DKIM selectors the smart host signs with for MAIL_DOMAIN, so the DNS
+# check can look for them. Optional.
+#DKIM_SELECTORS="selector1 selector2"
