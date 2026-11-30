@@ -179,4 +179,7 @@ Everything it uses is in the base system.
 
 ## Licence
 
-ISC; see `LICENSE`.
+ISC; see [LICENCE](LICENCE). The code was written mostly with an AI
+model. It is not settled whether copyright applies to such code. Where
+it does, these are the terms, and where it does not, nothing restricts
+its use: the end of LICENCE says so.
