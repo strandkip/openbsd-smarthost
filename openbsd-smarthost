@@ -19,7 +19,7 @@
 #
 # usage: openbsd-smarthost [-npt] config
 #
-# See README.md for what it changes and why. ISC licence; see LICENSE.
+# See README.md for what it changes and why. ISC licence; see LICENCE.
 
 set -fu
 
