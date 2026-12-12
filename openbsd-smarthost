@@ -33,6 +33,9 @@ etc=/etc/mail
 label=smarthost
 sp=' '
 tab=$(printf '\t')
+cr=$(printf '\r')
+nl='
+'
 
 usage() {
 	echo "usage: $prog [-npt] config" >&2
@@ -52,8 +55,9 @@ say() {
 # anything that would need quoting there.
 check_value() {
 	case $2 in
-	*"$sp"*|*"$tab"*|*\"*|*\\*|*\'*)
-		die "$1 must not contain spaces, tabs, quotes or backslashes" ;;
+	*"$sp"*|*"$tab"*|*"$cr"*|*"$nl"*|*\"*|*\\*|*\'*)
+		die "$1 must not contain blanks, line breaks, quotes or" \
+		    "backslashes" ;;
 	esac
 }
 
@@ -169,7 +173,8 @@ if [ $newpw -eq 1 ] || ! have_secret; then
 fi
 
 # The password is only ever handled by shell builtins (read, and ksh's
-# print below), so it never shows up in ps(1). A here-document would
+# print below), so it never shows up in ps(1). print, not printf: in
+# OpenBSD's sh, printf is /usr/bin/printf, whose arguments ps(1) shows. A here-document would
 # put it in a temporary file, so there isn't one.
 pw=
 read_pw() {
@@ -411,6 +416,13 @@ dns_report() {
 	fi
 
 	envdom=${ENVELOPE_FROM:-$AUTH_USER}
+	case $envdom in
+	*@*) ;;
+	*)
+		say "AUTH_USER is not an address and ENVELOPE_FROM is not" \
+		    "set, so there is no sending domain; skipping the DNS checks"
+		return ;;
+	esac
 	envdom=${envdom#*@}
 	hdrdom=${MAIL_DOMAIN:-$envdom}
 
