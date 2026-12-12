@@ -33,6 +33,7 @@ etc=/etc/mail
 label=smarthost
 sp=' '
 tab=$(printf '\t')
+cr=$(printf '\r')
 nl='
 '
 
@@ -54,7 +55,7 @@ say() {
 # anything that would need quoting there.
 check_value() {
 	case $2 in
-	*"$sp"*|*"$tab"*|*"$nl"*|*\"*|*\\*|*\'*)
+	*"$sp"*|*"$tab"*|*"$cr"*|*"$nl"*|*\"*|*\\*|*\'*)
 		die "$1 must not contain blanks, line breaks, quotes or" \
 		    "backslashes" ;;
 	esac
