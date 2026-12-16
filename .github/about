@@ -5,6 +5,6 @@
 rank: 20
 description: One script that sends an OpenBSD box's mail through an authenticated smart host, with root's mail going to a person.
 state: working
-agents: one POSIX sh script that sends an OpenBSD box's mail through an
-agents: authenticated smart host over TLS, and points root's mail at a
-agents: person. Idempotent.
+agents: one script, for OpenBSD's /bin/sh, that sends an OpenBSD
+agents: box's mail through an authenticated smart host over TLS, and
+agents: points root's mail at a person. Idempotent.
