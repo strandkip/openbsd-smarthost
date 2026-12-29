@@ -24,6 +24,9 @@ changing it. The configuration is a shell fragment that it sources.
 - Values from the configuration end up in smtpd.conf, aliases(5) and
   `~/.forward`, so `check_value` refuses anything that would need
   quoting there, line breaks included.
+- Root writes nothing in the admin user's home directory, and reads
+  nothing there: `as_admin` does it as that user, through su(1), so that
+  what root may do never depends on what the user has put there.
 - Only `smtps://` and `smtp+tls://` smart hosts, since a password is
   sent to them.
 - The script predates the conventions' shell style and is indented
