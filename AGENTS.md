@@ -28,7 +28,9 @@ changing it. The configuration is a shell fragment that it sources.
   nothing there: `as_admin` does it as that user, through su(1), so that
   what root may do never depends on what the user has put there.
 - Only `smtps://` and `smtp+tls://` smart hosts, since a password is
-  sent to them.
+  sent to them. smtpd checks their certificates whether or not the action
+  says `tls` (`mta_tls_init()` in its mta_session.c, read in December
+  2026), but the configuration says it, so that nobody has to look it up.
 - The script predates the conventions' shell style and is indented
   with tabs; keep to that within it.
 

@@ -239,8 +239,10 @@ listen on socket
 listen on lo0
 
 action "local" mbox alias <aliases>
+# "tls" refuses a smart host without a valid certificate. smtpd would
+# do so anyway for this kind of address; this says so.
 action "relay" relay host $scheme://$label@$hostport \\
-	auth <secrets>$mailfrom
+	tls auth <secrets>$mailfrom
 
 match from local for domain <localnames> action "local"
 match from local for any action "relay"
