@@ -9,7 +9,8 @@ changes only what needs changing.
 
 - Hands all outbound mail to a smart host over TLS, authenticating
   with a username and password. Only `smtps://` and `smtp+tls://` are
-  accepted, and smtpd checks the server's certificate.
+  accepted, and smtpd sends nothing unless the server's certificate
+  is valid.
 - Points root at an admin user, and writes that user's `~/.forward`.
   The stock `/etc/mail/aliases` already points the system accounts at
   root, so cron, daily(8), security(8) and friends all end up there.
