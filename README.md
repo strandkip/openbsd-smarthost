@@ -114,7 +114,7 @@ the generated smtpd.conf is:
 
     action "local" mbox alias <aliases>
     action "relay" relay host smtps://smarthost@smtp.example.org \
-    	auth <secrets> mail-from "admin@example.org"
+    	tls auth <secrets> mail-from "admin@example.org"
 
     match from local for domain <localnames> action "local"
     match from local for any action "relay"
