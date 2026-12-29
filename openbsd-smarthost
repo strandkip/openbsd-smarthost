@@ -136,13 +136,9 @@ for sel in $DKIM_SELECTORS; do
 	check_value DKIM_SELECTORS "$sel"
 done
 
-pwent=$(awk -F: -v u="$ADMIN_USER" \
-    '$1 == u { print $3 ":" $4 ":" $6; exit }' /etc/passwd)
-[ -n "$pwent" ] || die "ADMIN_USER $ADMIN_USER is not in /etc/passwd"
-admin_uid=${pwent%%:*}
-pwent=${pwent#*:}
-admin_gid=${pwent%%:*}
-admin_home=${pwent#*:}
+admin_home=$(awk -F: -v u="$ADMIN_USER" \
+    '$1 == u { print $6; exit }' /etc/passwd)
+[ -n "$admin_home" ] || die "ADMIN_USER $ADMIN_USER is not in /etc/passwd"
 if [ -n "$ADMIN_FORWARD" ] && [ ! -d "$admin_home" ]; then
 	die "$ADMIN_USER's home directory $admin_home does not exist"
 fi
@@ -298,6 +294,43 @@ install_file() {
 	fi
 }
 
+# The admin user's home directory is theirs, so root does nothing in it:
+# as_admin runs a command there as them, whatever their login shell,
+# with the new .forward on its standard input and the file's name as $1.
+as_admin() {
+	(cd / && su -s /bin/sh "$ADMIN_USER" -c "$1" sh \
+	    "$admin_home/.forward") < "$work/forward"
+}
+
+install_forward() {
+	if as_admin '[ -f "$1" ] && cmp -s - "$1"'; then
+		return 0
+	fi
+	changed=1
+	if [ $dryrun -eq 1 ]; then
+		say "would change $admin_home/.forward:"
+		as_admin 'if [ -f "$1" ]; then
+				diff -u "$1" -
+			else
+				sed "s/^/+/"
+			fi'
+		return 0
+	fi
+	as_admin 'umask 022
+		if [ -d "$1" ]; then
+			exit 1
+		fi
+		if [ -f "$1" ] && [ ! -e "$1.orig" ]; then
+			cp -p "$1" "$1.orig" || exit 1
+		fi
+		t=$(mktemp "$1.XXXXXXXXXX") || exit 1
+		cat > "$t" && chmod 0644 "$t" && mv -f "$t" "$1" && exit 0
+		rm -f "$t"
+		exit 1' ||
+	    die "cannot install $admin_home/.forward as $ADMIN_USER"
+	say "updated $admin_home/.forward"
+}
+
 if [ $need_pw -eq 1 ]; then
 	changed=1
 	if [ $dryrun -eq 1 ]; then
@@ -333,8 +366,7 @@ if [ -n "$MAILNAME" ]; then
 	install_file "$work/mailname" $etc/mailname root wheel 0644
 fi
 if [ -n "$ADMIN_FORWARD" ]; then
-	install_file "$work/forward" "$admin_home/.forward" \
-	    "$admin_uid" "$admin_gid" 0644
+	install_forward
 fi
 install_file "$work/smtpd.conf" $etc/smtpd.conf root wheel 0644
 
